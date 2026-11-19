@@ -165,20 +165,23 @@ export function viewportL0Bbox(t) {
 }
 
 /**
- * Selected pyramid level for a zoom: the smallest level L with
- * level_downsamples[L] >= 1 / zoom (the finest level whose own
- * resolution still meets the on-screen resolution). Mirrors Python's
- * `select_level` (islide.plan) — the view uses it to detect level
- * changes between tile_geo pushes (cross-fade, docs/DESIGN.md §6.6).
+ * Selected pyramid level for a zoom: the largest level L with
+ * level_downsamples[L] <= 1 / zoom — the coarsest level whose own resolution
+ * still matches or beats the screen, so drawing a tile of it only ever
+ * down-scales (docs/DESIGN.md §4). This is OpenSlide's own rule, i.e.
+ * `slide.get_best_level_for_downsample(1 / zoom)`; a zoom asking for more
+ * detail than level 0 holds has no finer level to read and falls back to 0.
+ *
+ * Mirrors Python's `select_level` (islide/plan.py) exactly, including the
+ * fallbacks: the view uses it to detect level changes between tile_geo
+ * pushes (cross-fade, docs/DESIGN.md §6.6), and a drift between the two
+ * sides would cross-fade a level Python never sent.
  */
 export function selectLevel(downsamples, zoom) {
-  const need = 1 / zoom;
-  let L = downsamples.length - 1;
+  const need = 1 / zoom; // zoom 0 -> Infinity -> the coarsest level
+  let L = 0;
   for (let i = 0; i < downsamples.length; i += 1) {
-    if (downsamples[i] >= need) {
-      L = i;
-      break;
-    }
+    if (downsamples[i] <= need) L = i;
   }
   return L;
 }

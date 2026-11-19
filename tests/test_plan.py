@@ -42,7 +42,15 @@ def _read_extent(plan) -> tuple[tuple[int, int], tuple[int, int]]:
 
 
 class TestSelectLevel:
+    """The §4 selector is OpenSlide's rule: the largest ``L`` with
+    ``ds[L] <= 1/zoom``, i.e. the coarsest level still detailed enough for
+    the screen, so a tile draw never up-scales (except where no finer level
+    exists). ``tests/test_integration.py`` checks it against
+    ``get_best_level_for_downsample`` on a real pyramid."""
+
     def test_zoom_at_or_above_full_res(self):
+        # zoom > 1 asks for more detail than level 0 holds: the fallback is
+        # level 0, the one up-scale this rule cannot avoid.
         assert select_level((1.0, 2.0, 4.0), 4.0) == 0
         assert select_level((1.0, 2.0, 4.0), 1.0) == 0
 
@@ -52,6 +60,53 @@ class TestSelectLevel:
 
     def test_below_pyramid_range_falls_back_to_coarsest(self):
         assert select_level((1.0, 2.0, 4.0), 0.01) == 2
+
+    @pytest.mark.parametrize(
+        "ds", [(1.0, 2.0, 4.0), (1.0, 2.0, 4.0, 8.0), (1.0, 4.0003, 16.004, 64.08)]
+    )
+    @pytest.mark.parametrize(
+        "zoom",
+        [16.0, 4.0, 2.0, 1.0, 0.9, 0.6, 0.5, 0.4, 0.3, 0.26, 0.2, 0.1, 0.05, 0.01],
+    )
+    def test_draw_never_up_scales_and_level_is_the_coarsest_fit(self, ds, zoom):
+        """Two halves of the §4 rule, over a zoom ladder on 2x- and 4x-step
+        pyramids: the chosen level covers at most one screen px per level px
+        (no stretch — unless it is level 0 and the zoom is past level 0's
+        resolution), and the next coarser level would have stretched."""
+        L = select_level(ds, zoom)
+        if L > 0:
+            assert ds[L] * zoom <= 1.0 + 1e-9, (ds, zoom, L)
+        if L + 1 < len(ds):
+            assert ds[L + 1] * zoom > 1.0, (ds, zoom, L)
+
+    @pytest.mark.parametrize(
+        "ds", [(1.0, 2.0, 4.0), (1.0, 4.0, 16.0, 64.0)]
+    )
+    @pytest.mark.parametrize(
+        "zoom", [1.0, 0.9, 0.6, 0.5, 0.4, 0.3, 0.26, 0.2, 0.1, 0.05]
+    )
+    def test_read_scale_is_within_one_pyramid_step(self, ds, zoom):
+        """The cost side is bounded: the level is never *finer* than needed by
+        more than one pyramid step, i.e. the canvas shrink 1/(ds*zoom) stays
+        under the step ratio (max over the levels). The exception is a zoom
+        below the whole pyramid's range — the coarsest level is then all there
+        is, and the extra shrink is inherent, not a choice."""
+        L = select_level(ds, zoom)
+        if L + 1 >= len(ds):
+            return  # zoom below the pyramid's range: nothing coarser exists
+        step = max(b / a for a, b in zip(ds, ds[1:]))
+        assert 1.0 / (ds[L] * zoom) < step + 1e-9, (ds, zoom, L)
+
+    def test_just_below_1to1_keeps_the_fine_level(self):
+        """Regression for the blurry band one wheel notch under the 1:1 button.
+
+        The previous rule (smallest ``ds >= 1/zoom``) jumped a whole level for
+        every zoom in ``(1/step, 1)``: at zoom 0.9 it read ds 2 for 1.8x its
+        size, or ds 4 for 3.6x on a 4x-step pyramid (Aperio/Hamamatsu/TCGA).
+        """
+        assert select_level((1.0, 2.0, 4.0), 0.9) == 0    # 0.9x shrink
+        assert select_level((1.0, 4.0, 16.0), 0.9) == 0   # 0.9x, was level 1
+        assert select_level((1.0, 4.0, 16.0), 0.5) == 0   # 0.5x, was level 1
 
 
 class TestAnchor:

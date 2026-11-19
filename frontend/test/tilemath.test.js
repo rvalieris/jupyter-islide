@@ -119,10 +119,13 @@ test('viewport/transform wire form round-trip', () => {
 });
 
 // ------------------------------------------------------------------ tile levels
-test('selectLevel mirrors Python select_level (smallest ds >= 1/zoom)', () => {
+// Level selection: the coarsest level still detailed enough for the screen
+// (largest ds <= 1/zoom) — OpenSlide's rule, mirrored from plan.select_level.
+test('selectLevel mirrors Python select_level (largest ds <= 1/zoom)', () => {
   const ds = [1, 2, 4, 8];
-  assert.equal(math.selectLevel(ds, 8), 0);   // need 1/8
+  assert.equal(math.selectLevel(ds, 8), 0);   // need 1/8: nothing qualifies -> level 0
   assert.equal(math.selectLevel(ds, 2), 0);   // need 1/2
+  assert.equal(math.selectLevel(ds, 1), 0);   // need 1 -> ds 1
   assert.equal(math.selectLevel(ds, 0.5), 1); // need 2
   assert.equal(math.selectLevel(ds, 0.25), 2); // need 4
   assert.equal(math.selectLevel(ds, 0.125), 3); // need 8
@@ -131,6 +134,38 @@ test('selectLevel mirrors Python select_level (smallest ds >= 1/zoom)', () => {
   assert.equal(math.selectLevel(ds, 0.001), 3);
   // degenerate: zoom 0 (need = Infinity) -> coarsest
   assert.equal(math.selectLevel(ds, 0), 3);
+});
+
+test('selectLevel: a tile draw never up-scales (docs/DESIGN.md §4)', () => {
+  // ds[L] * zoom is the screen px a level pixel is drawn at: <= 1 means the
+  // canvas shrinks the tile (sharp) instead of stretching it (blurry).
+  // The exception is level 0 at a zoom past its resolution (zoom > 1),
+  // where no finer level exists to read.
+  for (const ds of [[1, 2, 4, 8], [1, 4, 16, 64]]) {
+    for (let k = -6; k <= 4; k += 1) {
+      const zoom = 2 ** k;
+      const L = math.selectLevel(ds, zoom);
+      if (L > 0) {
+        assert.ok(
+          ds[L] * zoom <= 1,
+          `${ds.join()} at zoom ${zoom}: level ${L} draws at ${ds[L] * zoom}px`,
+        );
+      }
+      if (L + 1 < ds.length) {
+        // the next coarser level would have been the blurry one
+        assert.ok(ds[L + 1] * zoom > 1, `${ds.join()} at zoom ${zoom}: not coarsest fit`);
+      }
+    }
+  }
+});
+
+test('selectLevel: just below 1:1 keeps the fine level (the old blur band)', () => {
+  // The previous rule (smallest ds >= 1/zoom) jumped a whole level for every
+  // zoom in (1/step, 1): at 0.9 it read ds 2 stretched 1.8x, or ds 4 stretched
+  // 3.6x on a 4x-step pyramid (Aperio/Hamamatsu, most TCGA SVS files).
+  assert.equal(math.selectLevel([1, 2, 4], 0.9), 0);   // ds 1 drawn at 0.9 px
+  assert.equal(math.selectLevel([1, 4, 16], 0.9), 0);  // was ds 4 at 3.6 px
+  assert.equal(math.selectLevel([1, 4, 16], 0.5), 0);  // was ds 4 at 2.0 px
 });
 
 test('visibleTiles reports each tile level (cross-fade input)', () => {

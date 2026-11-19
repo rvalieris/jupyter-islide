@@ -26,10 +26,19 @@ the only module that touches openslide; the notes below are the contract it reli
     at exactly level pixel `p` use `location = ceil(p * ds)` (see
     `islide/plan.py`'s grid anchor; tested for the real downsample factors
     of the test slide, including the non-integer ones).
-- `slide.get_best_level_for_downsample(ds) -> int` — picks the *coarsest*
-  level with `ds_level <= requested` (verified: it can return a level that
-  up-samples). islide uses its own never-up-scale selector instead: smallest
-  `L` with `ds[L] >= 1/zoom` (see `islide/plan.py`'s `select_level`).
+- `slide.get_best_level_for_downsample(downsample) -> int` — returns the
+  **last** level with `ds_level <= requested` (the libopenslide branches are:
+  `requested < ds[0]` → level 0; else the last `i` with `ds[i] <= requested`;
+  else the coarsest level). So it never up-scales *except* in its
+  `requested < 1` branch — a request finer than level 0, where level 0 is all
+  there is. That is the "can up-sample" caveat, and it is why `get_thumbnail`
+  pairs the call with a LANCZOS **shrink** (`Image.thumbnail` only shrinks)
+  and `deepzoom` with `tile.thumbnail(..., LANCZOS)`: both read *finer* than
+  the target and resample down. `islide/plan.py`'s `select_level` is this
+  same rule (largest `ds[L] <= 1/zoom`, DESIGN §4); the leftover factor
+  `1/(ds·zoom)` is applied by the canvas rather than PIL (§5 step 4), and
+  `tests/test_integration.py::test_select_level_matches_openslide` asserts
+  the two selectors agree on the test slide across the viewer's zoom range.
 - `slide.get_thumbnail(size=(w,h)) -> PIL.Image`
 - `slide.properties` dict carries `openslide.mpp-x/y`,
   `openslide.objective-power`, `openslide.vendor`, per-level dims/ds, …

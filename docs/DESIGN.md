@@ -126,14 +126,35 @@ trivial, and keeps the JS tiny.
   - Microscope magnification and µm/px are derived:
     `mpp_screen = mpp_level0 / zoom` (mpp from the `openslide.mpp-x`
     property); the JS readout shows both (`"2× · 500 µm/px"`).
-- **Level selection:** for the current zoom pick the *finest* pyramid
-  level L with `downsample[L] >= 1/zoom` (smallest such L; coarsest level
-  as a fallback below the pyramid's range). At that level the slide is at
-  least as detailed as the screen, so rendering only ever down-scales
-  (crisp, cheap). We do **not** use
-  `slide.get_best_level_for_downsample(1/zoom)`: it picks the *coarsest*
-  level with `ds <= requested`, which can up-scale (see
-  [openslide-api.md](openslide-api.md)).
+- **Level selection:** for the current zoom pick the *coarsest* pyramid
+  level L with `downsample[L] <= 1/zoom` (the **largest** such `ds`; level 0
+  as the fallback when the zoom asks for more detail than level 0 holds).
+  A level pixel then covers at most one screen pixel (`ds·zoom ≤ 1`), so a
+  tile draw only ever **down**-scales — the sharp choice — and the leftover
+  factor `1/(ds·zoom)`, always under one pyramid step, is what the canvas
+  shrinks.
+
+  This is OpenSlide's own rule: exactly
+  `slide.get_best_level_for_downsample(1/zoom)` — libopenslide returns the
+  **last** level with `ds ≤ requested` — the selector `get_thumbnail` and
+  `deepzoom` build on, with `get_thumbnail` applying that same leftover
+  factor as one LANCZOS shrink where we let the canvas do it (§5 step 4).
+  The method's documented weakness — it "can up-scale" — is only its
+  `requested < 1` branch (more detail than level 0 has), where it returns
+  level 0 because nothing finer exists; the middle of the pyramid is exactly
+  where the `≤` rule is sharp. `select_level` is checked against
+  `get_best_level_for_downsample` on a real pyramid in
+  `tests/test_integration.py::test_select_level_matches_openslide`; see
+  [openslide-api.md](openslide-api.md).
+
+  Two costs follow, accepted deliberately: **reads** — a pyramid that steps
+  more coarsely than the screen needs (Aperio/Ventana/Hamamatsu step 4×;
+  TCGA SVS files are usually `[1, 4, 16, 64]`) reads a full step finer in
+  the worst zoom of such a gap, up to `step²` the pixels/tiles (§9 note);
+  and **HiDPI** — `zoom` is CSS px (§6.2) and no `dpr` crosses the wire, so
+  selection is CSS-space and a 2× display ends up drawing its sharpest
+  levels 1–2× upscaled in *device* px (level 0 is all there is beyond
+  `zoom = 1`).
 
 ## 5. Rendering Pipeline
 
@@ -160,8 +181,12 @@ Per viewport change (coalesced to at most one in-flight pass):
    `jpeg_quality=1..95` constructor argument) → base64 in the `tiles`
    trait: `{ "<L>:<tx>:<ty>": "data:image/jpeg;base64,…" }`.
 4. **Draw.** The JS view composites tiles into `canvas.islide-canvas` at
-   `screen_pos = (tile_pos_in_slide / zoom)` with `imageSmoothing` on for
-   down-scale levels, then the full-slide overlay image (if set) and, on
+   `screen_pos = (tile_pos_in_slide / zoom)`. The selected level is at or
+   finer than the screen (§4), so that draw is a *shrink* — by up to one
+   pyramid step — except at level 0 with `zoom > 1`, where nothing finer
+   exists; `imageSmoothingQuality = 'high'` is set on the context so the
+   shrink is filtered, since the default (plain bilinear, no prefilter)
+   aliases past ~2×. Then the full-slide overlay image (if set) and, on
    the second canvas, the annotations. The canvas background is a
    gray/white checkerboard (transparency-checkerboard style, an 8-px
    check), painted as a repeating pattern fill before the tiles; over
@@ -482,7 +507,7 @@ moment the push lands. The cross-fade (OSD's `blendTime` idea) instead:
   screen while the level it is *entering* fills in tile by tile.
 - **Per-level alpha** — pure
   `levelAlphas(transition, zoom, levelDownsamples, now) -> {level: alpha}`:
-  - `selected(z)` = the §4 rule (smallest `L` with `ds[L] >= 1/z`),
+  - `selected(z)` = the §4 rule (the largest `L` with `ds[L] <= 1/z`),
     mirrored as `selectLevel` in `tilemath.js` and unit-tested against
     `plan.select_level` on a shared downsample table.
   - A **transition** is recorded when `selected(z)` changes between two
@@ -699,9 +724,24 @@ behavior, why `get_best_level_for_downsample` is not used, …): see
 | Pan responsiveness (cached region) | ≤ 1 frame of perceived lag; tiles already on JS side |
 | Pan into uncached region (drag in flight) | the viewport syncs every 120 ms **during** the drag (not only on release), so the kernel fetches behind the pointer: center-first, ≤ ~300 ms per 1280×720 pass on a local NVMe, chunks landing progressively |
 | Zoom into uncached region | viewport-center chunk first: the center visible within one 1024 px-block read + round trip (≤ ~200 ms); each remaining chunk is pushed as its own read lands, in the same render pass |
-| Tile transfer per full viewport | ≤ ~400 KB (≈ 20 tiles × 20 KB JPEG) |
+| Tile transfer per full viewport | ≤ ~400 KB (≈ 20 tiles × 20 KB JPEG) at a zoom the pyramid matches; the worst zoom of a pyramid step costs up to `step²` more reads (§4) — measured peaks at 1280×720 with 256 px tiles: 77 tiles / 5.0 MP read (~1.5 MB JPEG) on a 2×-step slide, 252 tiles / 16.5 MP (~5 MB, 24 chunks) on a 4×-step slide |
 | Steady-state memory (cache on) | ≤ ~256 MB in the JS view worst case (`image_cache_max` 1000 tiles × ≤ 256 KB decoded) + the kernel `TileCache` (same tile count, encoded JPEG data URLs — much less) + slide handle overhead |
 | Idle CPU | 0 (no polling; everything is trait-driven) |
+
+The §4 level rule buys sharpness with reads: at the worst zoom of a gap the
+canvas shrinks by 1/step, so a plan reads a full pyramid step finer than the
+screen strictly needs — up to `step²` the tiles, while the *displayed* pixels
+never change. Measured over a zoom ladder at 1280×720, 256 px tiles: a
+2×-step slide (CMU-1, Mirax, most pyramidal TIFFs) peaks at 77 tiles /
+5.0 MP where the coarser choice would read 19 / 1.3 MP — 4× the reads, about
+1.5 MB on the wire, one render pass, inside the canvas budget; a 4×-step
+slide (Aperio/Hamamatsu) peaks at 252 tiles / 16.5 MP across 24 chunks
+(~5 MB), which is not. If that ever hurts, `tile_size` is the cheap knob —
+the same pixels in fewer reads and messages, at the cost of coarser
+cache/LRU granularity. The other way out is `deepzoom`'s: shrink each tile in
+Python to a quantized display scale so the wire carries the *display*
+resolution, which needs virtual levels in the cache key and display-px
+geometry on the wire — out of scope (§6.6.3).
 
 Explicit non-goals: no prefetching of off-screen tiles (the LRU cache
 makes back-pans free, which covers 90 % of the benefit); no

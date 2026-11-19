@@ -79,20 +79,42 @@ class ReadPlan:
 
 
 def select_level(level_downsamples: tuple[float, ...], zoom: float) -> int:
-    """Finest pyramid level that is at least as detailed as the screen.
+    """Coarsest pyramid level that is still at least as detailed as the screen.
 
-    Picks the smallest ``L`` with ``downsample[L] >= 1/zoom``, so rendering
-    only ever down-scales (never a blurry up-scale). Falls back to the
-    coarsest available level when the zoom is below the pyramid's range.
+    Picks the largest ``L`` with ``downsample[L] <= 1/zoom``, i.e. the last
+    level whose own resolution still matches or beats the screen. A level
+    pixel then covers at most one screen pixel (``ds * zoom <= 1``), so a
+    tile draw only ever down-scales; the leftover factor ``1 / (ds * zoom)``,
+    always below one pyramid step, is what the canvas shrinks. That is the
+    sharp choice; the price is on the read side (see below).
 
-    Note: this is *not* ``get_best_level_for_downsample(1/zoom)`` — OpenSlide
-    picks the coarsest level with ``ds <= need`` (which may up-scale).
+    This *is* OpenSlide's own rule: it is exactly
+    ``slide.get_best_level_for_downsample(1/zoom)`` — libopenslide returns
+    the last level with ``ds <= requested`` — the selector
+    ``get_thumbnail`` and ``deepzoom`` build on (``get_thumbnail`` applies
+    the same leftover factor as one LANCZOS shrink instead of a canvas
+    resample). ``tests/test_integration.py`` pins the two against each other
+    on a real slide.
+
+    Two costs follow from it, both documented in docs/DESIGN.md §4:
+
+    * When the zoom asks for more detail than level 0 holds (``zoom > 1``),
+      no level qualifies and the fallback is level 0 — the only up-scale
+      this rule leaves, and the only one OpenSlide's rule cannot avoid.
+    * When a pyramid step is coarser than the screen needs (Aperio/Ventana
+      and Hamamatsu step by 4x), the worst zoom in such a gap reads a full
+      step finer — up to ``step**2`` times the pixels/tiles of a matched
+      level.
+
+    ``zoom`` arrives finite and positive (both sides clamp it:
+    ``_set_viewport_sync``/``_zoom_floor`` here, ``_zoomBounds`` in the JS
+    view), so ``need`` is never infinite; an empty level table gives 0.
     """
     need = 1.0 / zoom
-    L = len(level_downsamples) - 1
-    for L, ds in enumerate(level_downsamples):
-        if ds >= need:
-            break
+    L = 0
+    for i, ds in enumerate(level_downsamples):
+        if ds <= need:
+            L = i
     return L
 
 

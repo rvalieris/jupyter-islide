@@ -15,8 +15,8 @@ except ImportError:
 from islide.backend import OpenSlideBackend
 from islide.cache import TileCache
 from islide.fetch import fetch_chunk
-from islide.plan import anchor_l0, plan_viewport
-from islide.viewport import Viewport
+from islide.plan import anchor_l0, plan_viewport, select_level
+from islide.viewport import Viewport, fit_zoom
 
 from util import SLIDE_PATH, screen_covered, tile_level_rect
 
@@ -66,6 +66,33 @@ def test_meta(backend):
     assert m.mpp == 1000
 
 
+def test_select_level_matches_openslide(backend):
+    """§4: the level selector *is* OpenSlide's rule, checked on a real pyramid.
+
+    ``select_level(dss, zoom)`` must equal
+    ``slide.get_best_level_for_downsample(1/zoom)`` — the selector
+    ``get_thumbnail`` and ``openslide.deepzoom`` build on — across the zoom
+    range the viewer can reach (the fit floor through the 16x ceiling), and
+    therefore at both fallbacks: a zoom past level 0's resolution (level 0,
+    the only level there is) and a zoom below the pyramid's range (the
+    coarsest level). The second half is the point of the rule: the chosen
+    level is at or finer than the screen, so the canvas shrinks each tile
+    (``ds * zoom <= 1``) instead of stretching it — the blurry case.
+    """
+    import openslide
+
+    dss = backend.meta.level_downsamples
+    fit = fit_zoom(backend.meta, 960, 540)
+    ladder = [fit / 4, fit, fit * 2, 0.007, 0.02, 0.05, 0.1, 0.2, 0.3,
+              0.4, 0.5, 0.6, 0.7, 0.9, 1.0, 2.0, 4.0, 8.0, 16.0]
+    with openslide.OpenSlide(SLIDE) as osr:
+        for zoom in ladder:
+            level = select_level(dss, zoom)
+            assert level == osr.get_best_level_for_downsample(1.0 / zoom), zoom
+            if level > 0:  # level 0 at zoom > 1 is the up-scale with no alternative
+                assert dss[level] * zoom <= 1.0, (zoom, level, dss[level])
+
+
 def test_render_roundtrip(backend):
     cache = TileCache()
     cb = CountingBackend(backend)
@@ -76,11 +103,26 @@ def test_render_roundtrip(backend):
     tiles: dict = {}
     for chunk in plan.chunks:
         tiles.update(fetch_chunk(cb, cache, chunk, plan))
-    assert cb.reads == 1  # one big read for the whole viewport
+    # One covering read per chunk (all tiles cold). At the fit zoom of a 2x
+    # pyramid the whole slide lands in one 1024 px block; cells entirely off
+    # the level are pruned, so a fit viewport is one chunk even though its
+    # grid reaches past the level edge.
+    assert cb.reads == len(plan.chunks)
+    lw, lh = backend.meta.level_dimensions[plan.level]
+    biggest = 0
     for t in plan.tiles:
+        _, tx, ty = t.key
         url = tiles[t.key]
         assert url.startswith("data:image/jpeg;base64,")
-        assert len(url) > 1000
+        # The decoded tile is exactly its grid cell clipped to the level: a
+        # full 256 px cell in the middle of the slide, a sliver at the edge
+        # (the fit-zoom grid always reaches one).
+        assert _decode_data_url(url).size == (
+            min(tx * 256 + 256, lw) - tx * 256,
+            min(ty * 256 + 256, lh) - ty * 256,
+        )
+        biggest = max(biggest, len(url))
+    assert biggest > 1000  # a full cell is real image content, not a stub
 
 
 def test_cache_warm_second_fetch_no_reads(backend):

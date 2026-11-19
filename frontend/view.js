@@ -1245,6 +1245,12 @@ export class SlideView extends DOMWidgetView {
     }
     const ctx = this._canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    // The selected level is at or finer than the screen (docs/DESIGN.md §4),
+    // so a tile is usually drawn *down*-scaled — by up to one pyramid step
+    // (4x on Aperio/Hamamatsu). The canvas default filter is plain bilinear,
+    // which aliases once a shrink passes ~2x, so ask for the better one;
+    // browsers without a quality knob ignore the assignment.
+    ctx.imageSmoothingQuality = 'high';
     // Cross-fade the incoming level. `_blend` is the transition
     // recorded at the last tile_geo push; levelAlphas() yields the
     // per-level alpha (new level at 1, old level fading 1 -> 0). When no
