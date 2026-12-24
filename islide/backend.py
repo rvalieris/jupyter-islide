@@ -107,11 +107,12 @@ class OpenSlideBackend:
 
     def _init_meta(self) -> None:
         props = dict(self._os.properties)
+        # Python ints: a wrapped slide may hold numpy ones, which overflow.
         self.meta = SlideMeta(
-            dimensions=tuple(self._os.dimensions),
+            dimensions=tuple(int(v) for v in self._os.dimensions),
             level_count=int(self._os.level_count),
             level_downsamples=tuple(self._os.level_downsamples),
-            level_dimensions=tuple(self._os.level_dimensions),
+            level_dimensions=tuple((int(w), int(h)) for w, h in self._os.level_dimensions),
             mpp=_parse_mpp(props),
             vendor=props.get("openslide.vendor"),
         )

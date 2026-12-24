@@ -33,9 +33,15 @@ display(v)                                         # display the widget
 v.center_on(23000, 16457)    # level-0 slide coordinates
 v.set_zoom(2.0)
 v.viewport_bbox()           # current view in level-0 px
-v.read_crop(v.viewport_bbox())  # PIL image of the current view
+v.read_crop(v.viewport_bbox())  # PIL image of the current view, at level 0
+v.read_crop(v.viewport_bbox(), level=2)  # the same region at a lower resolution
 v.canvas_h = 900            # resize the viewport height
 ```
+
+To protect the kernel's memory, `read_crop` raises a `ValueError` for more than
+100 million pixels (400 MB, before any copy). So does opening a slide if the
+level that OpenSlide reads for the minimap is larger than that. Change the limit with
+`SlideViewer(..., max_read_pixels=N)`, or pass `None` for no limit.
 
 ## Annotations
 

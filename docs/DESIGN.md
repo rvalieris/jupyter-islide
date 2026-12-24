@@ -626,6 +626,10 @@ bbox = v.viewport_bbox()       # (x0, y0, x1, y1) in slide coords, clamped
 
 # data out
 img = v.read_crop(bbox)        # PIL Image at level 0 (RGBA)
+img = v.read_crop(bbox, level=2)  # same region, level-2 resolution
+                               # ValueError above max_read_pixels
+                               # (default 100 million; also caps the
+                               # level read for the minimap)
 
 # full-slide overlay (e.g. a model heatmap PNG at the slide's
 # get_thumbnail scale) — over the tiles, under the annotations
