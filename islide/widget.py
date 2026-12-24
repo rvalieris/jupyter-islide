@@ -30,7 +30,7 @@ from .backend import OpenSlideBackend, _object_path
 from .cache import TileCache
 from .encode import jpeg_data_url, png_data_url
 from .fetch import fetch_chunk
-from .plan import Chunk, ReadPlan, plan_viewport
+from .plan import Chunk, ReadPlan, level_for_downsample, plan_viewport
 from .viewport import SlideMeta, Viewport, fit_zoom
 
 __all__ = ["SlideViewer"]
@@ -51,6 +51,10 @@ DEFAULT_PLANNING_WIDTH = 960
 # ``tests/test_wire_constants.py`` asserts the pair against the JS constants.
 MAX_ZOOM = 16.0  # ceiling, in screen px per level-0 px
 MIN_ZOOM_PAD = 4  # floor: the canvas' fit zoom divided by this pad
+
+# Default cap on the pixels one ``read_crop`` or the minimap read may load.
+# OpenSlide returns 4 bytes per pixel, so this is 400 MB before any copy.
+MAX_READ_PIXELS = 100_000_000
 
 # Overlay aspect tolerance: a full-slide image (e.g. a get_thumbnail
 # output) matches the slide's aspect ratio up to integer rounding.
@@ -327,6 +331,7 @@ class SlideViewer(widgets.DOMWidget):
         *,
         slide: Any | None = None,
         jpeg_quality: int = 85,
+        max_read_pixels: int | None = MAX_READ_PIXELS,
     ) -> None:
         """Create a viewer from a file path, or from an already-opened
         openslide-compatible object (``slide=``; exactly one of the two).
@@ -338,6 +343,11 @@ class SlideViewer(widgets.DOMWidget):
         JS view's decoded images *and* the kernel's :class:`TileCache`
         (both LRU, counted in tiles; set at construction or at runtime
         via ``v.image_cache_max = N``).
+
+        ``max_read_pixels`` caps the pixels loaded by one :meth:`read_crop`
+        or by the minimap (OpenSlide's ``get_thumbnail`` reads a whole
+        level); a larger read raises ``ValueError`` before anything is
+        allocated. ``None`` = no cap.
         """
         super().__init__()
         # Teardown state before anything that can raise, so __del__/close()
@@ -352,9 +362,12 @@ class SlideViewer(widgets.DOMWidget):
             ) from e
         if not 1 <= q <= 95:
             raise ValueError(f"jpeg_quality must be in 1..95, got {jpeg_quality!r}")
+        if max_read_pixels is not None and max_read_pixels <= 0:
+            raise ValueError(f"max_read_pixels must be > 0 or None, got {max_read_pixels!r}")
         slide_obj, self.path = _require_slide_source(path, slide)
         self._initial_slide = slide_obj
         self._jpeg_quality = q
+        self._max_read_pixels = max_read_pixels
         self.canvas_h = int(canvas_h)
         self.image_cache_max = int(image_cache_max)
         self.tile_size = int(tile_size)
@@ -385,7 +398,13 @@ class SlideViewer(widgets.DOMWidget):
         self.observe(self._on_last_polygon_change, names="last_polygon")
         self.observe(self._on_annotation_edit_change, names="annotation_edit")
         self.observe(self._on_resync_change, names="resync")
-        self._open()
+        try:
+            self._open()
+        except Exception:
+            if slide_obj is not None:
+                self.backend = None  # a caller's slide stays open for a retry
+            self.close()
+            raise
 
         # Frontend-initiated disposal (e.g. clearing the cell output) sends
         # a comm close without any Python-side dispose hook in ipywidgets 8,
@@ -430,7 +449,25 @@ class SlideViewer(widgets.DOMWidget):
     def _overview_data_url(self, backend, meta: SlideMeta, height: int = 180) -> str:
         w, h = meta.dimensions
         mw = max(1, round(height * w / h))
+        # get_thumbnail() reads the whole of the level it picks, this one.
+        level = level_for_downsample(meta.level_downsamples, max(w / mw, h / height))
+        self._check_read_size(
+            meta.level_dimensions[level],
+            "The slide has no smaller level that suits the minimap: convert it "
+            "to a pyramidal image, or pass max_read_pixels=None to open it anyway.",
+        )
         return jpeg_data_url(backend.thumbnail((mw, height)))
+
+    def _check_read_size(self, size: tuple[int, int], advice: str) -> None:
+        """Raise ``ValueError`` if reading ``size`` exceeds the pixel cap."""
+        w, h = size
+        cap = self._max_read_pixels
+        if cap is not None and w * h > cap:
+            raise ValueError(
+                f"this would read {w:,} x {h:,} pixels "
+                f"({w * h * 4 / 1e6:,.0f} MB); the limit is {cap:,} pixels "
+                f"(max_read_pixels). {advice}"
+            )
 
     def close(self) -> None:
         """Close the slide handle and release the widget.
@@ -744,15 +781,38 @@ class SlideViewer(widgets.DOMWidget):
         return (max(0.0, x0), max(0.0, y0), min(float(w), x1), min(float(h), y1))
 
     def read_crop(self, bbox: tuple[float, float, float, float], level: int = 0):
-        """Read a level-0-bbox region as a PIL image (level 0 by default)."""
+        """Read a region as a PIL image, at level 0 by default.
+
+        ``bbox`` is always in level-0 px. The image has the resolution of
+        ``level``, so its size is the bbox's scaled to that level and
+        rounded to its pixels. Raises ``ValueError`` above ``max_read_pixels``.
+        """
+        meta = self._meta
+        assert meta is not None
+        if not 0 <= level < meta.level_count:
+            raise ValueError(f"level must be in 0..{meta.level_count - 1}, got {level!r}")
         x0, y0, x1, y1 = (int(v) for v in bbox)
-        w, h = self._meta.dimensions  # type: ignore[union-attr]
+        w, h = meta.dimensions
         x0, y0 = max(0, x0), max(0, y0)
         x1, y1 = min(w, x1), min(h, y1)
         if x1 <= x0 or y1 <= y0:
             raise ValueError(f"empty crop bbox: {bbox}")
         assert self.backend is not None
-        return self.backend.read_region((x0, y0), level, (x1 - x0, y1 - y0))
+        # Scale by the level's real size: its downsample is the mean of the two
+        # axis ratios, so it can miss the last columns or run past the edge.
+        lw, lh = meta.level_dimensions[level]
+        lx0, ly0 = min(round(x0 * lw / w), lw - 1), min(round(y0 * lh / h), lh - 1)
+        size = (
+            max(1, round(x1 * lw / w) - lx0),
+            max(1, round(y1 * lh / h) - ly0),
+        )
+        self._check_read_size(
+            size, "Read a smaller region, or a lower-resolution level (level=...)."
+        )
+        ds = meta.level_downsamples[level]
+        # Round down: a read that starts inside a level pixel is blended with
+        # what lies past the slide's right and bottom edge.
+        return self.backend.read_region((int(lx0 * ds), int(ly0 * ds)), level, size)
 
     # ------------------------------------------------- read-only annotations
     def set_annotations(self, source: str | Path | dict) -> dict:

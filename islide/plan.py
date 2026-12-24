@@ -78,6 +78,16 @@ class ReadPlan:
     chunks: tuple[Chunk, ...]
 
 
+def level_for_downsample(level_downsamples: tuple[float, ...], need: float) -> int:
+    """OpenSlide's ``get_best_level_for_downsample``: the last level with
+    ``ds <= need``, or level 0."""
+    L = 0
+    for i, ds in enumerate(level_downsamples):
+        if ds <= need:
+            L = i
+    return L
+
+
 def select_level(level_downsamples: tuple[float, ...], zoom: float) -> int:
     """Coarsest pyramid level that is still at least as detailed as the screen.
 
@@ -110,12 +120,7 @@ def select_level(level_downsamples: tuple[float, ...], zoom: float) -> int:
     ``_set_viewport_sync``/``_zoom_floor`` here, ``_zoomBounds`` in the JS
     view), so ``need`` is never infinite; an empty level table gives 0.
     """
-    need = 1.0 / zoom
-    L = 0
-    for i, ds in enumerate(level_downsamples):
-        if ds <= need:
-            L = i
-    return L
+    return level_for_downsample(level_downsamples, 1.0 / zoom)
 
 
 def anchor_l0(p: int, ds: float) -> int:
